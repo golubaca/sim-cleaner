@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""sim-cleaner — iOS Simulator Storage Manager.
+"""dev-cleaner — macOS Developer Storage Manager.
 
-Analyzes and cleans iOS simulator runtimes, devices, orphaned data,
-and caches. Single-file CLI tool, no external dependencies.
+Analyzes and cleans simulator data, Xcode caches, node_modules,
+Docker resources, Homebrew caches, and app caches.
+Single-file CLI tool, no external dependencies.
 
-Requires: Python 3.10+, macOS with Xcode command line tools.
+Requires: Python 3.10+, macOS.
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ from typing import Optional
 
 # ─── Constants ────────────────────────────────────────────────────────────────
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 
 CORE_SIM_DIR = Path.home() / "Library" / "Developer" / "CoreSimulator"
 DEVICES_DIR = CORE_SIM_DIR / "Devices"
@@ -48,6 +49,19 @@ USER_CACHE_DIRS = [
 UUID_RE = re.compile(
     r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
 )
+
+XCODE_DERIVED_DATA = Path.home() / "Library" / "Developer" / "Xcode" / "DerivedData"
+XCODE_ARCHIVES = Path.home() / "Library" / "Developer" / "Xcode" / "Archives"
+XCODE_DEVICE_SUPPORT = Path.home() / "Library" / "Developer" / "Xcode" / "iOS DeviceSupport"
+
+APP_CACHE_TARGETS = [
+    ("Xcode: Build cache", Path.home() / "Library" / "Caches" / "com.apple.dt.Xcode"),
+    ("VSCode: Cache", Path.home() / "Library" / "Application Support" / "Code" / "Cache"),
+    ("VSCode: CachedData", Path.home() / "Library" / "Application Support" / "Code" / "CachedData"),
+    ("VSCode: CachedExtensionVSIXs", Path.home() / "Library" / "Application Support" / "Code" / "CachedExtensionVSIXs"),
+    ("VSCode: Cache (Library)", Path.home() / "Library" / "Caches" / "com.microsoft.VSCode"),
+    ("VSCode: ShipIt", Path.home() / "Library" / "Caches" / "com.microsoft.VSCode.ShipIt"),
+]
 
 
 # ─── ANSI Colors ──────────────────────────────────────────────────────────────
@@ -122,15 +136,20 @@ class Status(Enum):
 class ItemKind(Enum):
     RUNTIME = "Runtime"
     DEVICE = "Device"
-    ORPHAN = "Orphaned Directory"
-    CACHE = "Cache"
+    ORPHAN = "Orphaned Dir"
+    SIM_CACHE = "Sim Cache"
+    XCODE_DATA = "Xcode Data"
+    NODE_MODULES = "node_modules"
+    DOCKER = "Docker"
+    HOMEBREW = "Homebrew"
+    APP_CACHE = "App Cache"
 
 
 @dataclass
 class CleanableItem:
     kind: ItemKind
     name: str
-    identifier: str  # UUID or path
+    identifier: str  # UUID, path, or command
     size_bytes: int
     status: Status
     detail: str = ""
@@ -150,6 +169,10 @@ class CleanableItem:
                 return Color.yellow(self.status.value)
             case Status.ORPHANED:
                 return Color.red(self.status.value)
+
+
+# Section = (group_name, section_title, items)
+Section = tuple[str, str, list[CleanableItem]]
 
 
 # ─── Utilities ────────────────────────────────────────────────────────────────
@@ -196,7 +219,6 @@ def get_active_xcode_runtime_prefix() -> Optional[str]:
     try:
         result = run_cmd(["xcodebuild", "-version"], timeout=10)
         if result.returncode == 0:
-            # Extract build version like "16C5032a" from output
             for line in result.stdout.strip().splitlines():
                 if "Build version" in line:
                     return line.split()[-1]
@@ -212,6 +234,11 @@ def read_plist(path: Path) -> Optional[dict]:
             return plistlib.load(f)
     except Exception:
         return None
+
+
+def cmd_available(name: str) -> bool:
+    """Check if a command is available on PATH."""
+    return shutil.which(name) is not None
 
 
 # ─── Spinner ──────────────────────────────────────────────────────────────────
@@ -250,11 +277,15 @@ class Spinner:
             self._thread.join()
 
 
-# ─── Scanners ─────────────────────────────────────────────────────────────────
+# ─── Simulator Scanners ──────────────────────────────────────────────────────
 
 def scan_runtimes() -> list[CleanableItem]:
     """Scan installed simulator runtimes via simctl."""
     items: list[CleanableItem] = []
+
+    if not cmd_available("xcrun"):
+        return items
+
     try:
         result = run_cmd(["xcrun", "simctl", "runtime", "list", "-j"], timeout=30)
         if result.returncode != 0:
@@ -267,7 +298,6 @@ def scan_runtimes() -> list[CleanableItem]:
 
     xcode_build = get_active_xcode_runtime_prefix()
 
-    # data is a dict keyed by UUID, values are runtime info dicts
     runtime_entries = data.values() if isinstance(data, dict) else data
 
     for rt in runtime_entries:
@@ -278,7 +308,6 @@ def scan_runtimes() -> list[CleanableItem]:
         version = rt.get("version", "")
         platform = rt.get("platformIdentifier", rt.get("platform", ""))
         platform_short = platform.split(".")[-1] if "." in platform else platform
-        # Map simulator platform names to friendly names
         _platform_map = {
             "iphonesimulator": "iOS",
             "appletvsimulator": "tvOS",
@@ -292,7 +321,6 @@ def scan_runtimes() -> list[CleanableItem]:
         if build:
             name += f" ({build})"
 
-        # Determine status
         if state == "ready":
             status = Status.ACTIVE
         elif xcode_build and build and build.startswith(xcode_build[:3]):
@@ -317,6 +345,9 @@ def scan_devices() -> tuple[list[CleanableItem], set[str]]:
     items: list[CleanableItem] = []
     known_uuids: set[str] = set()
 
+    if not cmd_available("xcrun"):
+        return items, known_uuids
+
     try:
         result = run_cmd(["xcrun", "simctl", "list", "devices", "-j"], timeout=30)
         if result.returncode != 0:
@@ -330,9 +361,7 @@ def scan_devices() -> tuple[list[CleanableItem], set[str]]:
     devices = data.get("devices", {})
     for runtime_id, device_list in devices.items():
         runtime_short = runtime_id.split(".")[-1] if "." in runtime_id else runtime_id
-        # Convert SimRuntime-iOS-26-2 to iOS 26.2
         runtime_short = runtime_short.replace("SimRuntime-", "")
-        # Replace dashes between digits with dots, others with spaces
         runtime_short = re.sub(r"(\d)-(\d)", r"\1.\2", runtime_short)
         runtime_short = runtime_short.replace("-", " ")
 
@@ -346,7 +375,6 @@ def scan_devices() -> tuple[list[CleanableItem], set[str]]:
             data_path = dev.get("dataPath", "")
             size = dev.get("dataPathSize", 0) or 0
 
-            # If size is 0, try to measure
             if size == 0 and data_path:
                 dp = Path(data_path)
                 if dp.exists():
@@ -380,17 +408,13 @@ def scan_orphaned_devices(known_uuids: set[str]) -> list[CleanableItem]:
     if not DEVICES_DIR.exists():
         return items
 
-    # Also read device_set.plist for UUIDs managed by CoreSimulator
     plist_uuids: set[str] = set()
-    device_set_plist = CORE_SIM_DIR / "Devices" / ".." / "device_set.plist"
-    # Try the standard location
     for candidate in [
         CORE_SIM_DIR / "device_set.plist",
         DEVICES_DIR.parent / "device_set.plist",
     ]:
         plist = read_plist(candidate)
         if plist:
-            # Walk the plist to find all UUID strings
             _extract_uuids_from_plist(plist, plist_uuids)
             break
 
@@ -411,9 +435,7 @@ def scan_orphaned_devices(known_uuids: set[str]) -> list[CleanableItem]:
         if dirname in all_known:
             continue
 
-        # This directory is not tracked — orphaned
         size = dir_size_bytes(entry)
-        # Try to get device name from device.plist
         dev_name = "Unknown device"
         dev_plist = read_plist(entry / "device.plist")
         if dev_plist:
@@ -448,7 +470,7 @@ def _extract_uuids_from_plist(obj: object, out: set[str]) -> None:
             _extract_uuids_from_plist(v, out)
 
 
-def scan_caches() -> list[CleanableItem]:
+def scan_sim_caches() -> list[CleanableItem]:
     """Scan simulator cache directories."""
     items: list[CleanableItem] = []
 
@@ -456,11 +478,11 @@ def scan_caches() -> list[CleanableItem]:
         if cache_dir.exists():
             size = dir_size_bytes(cache_dir)
             items.append(CleanableItem(
-                kind=ItemKind.CACHE,
+                kind=ItemKind.SIM_CACHE,
                 name=f"User cache: {cache_dir.name}",
                 identifier=str(cache_dir),
                 size_bytes=size,
-                status=Status.ORPHANED,  # Caches are always safe to delete
+                status=Status.ORPHANED,
                 detail=f"path={cache_dir}",
                 needs_sudo=False,
             ))
@@ -474,7 +496,7 @@ def scan_caches() -> list[CleanableItem]:
             except ValueError:
                 rel = cache_dir.name
             items.append(CleanableItem(
-                kind=ItemKind.CACHE,
+                kind=ItemKind.SIM_CACHE,
                 name=f"System cache: {rel}",
                 identifier=str(cache_dir),
                 size_bytes=size,
@@ -486,12 +508,264 @@ def scan_caches() -> list[CleanableItem]:
     return items
 
 
+# ─── Xcode Data Scanner ─────────────────────────────────────────────────────
+
+def scan_xcode_data() -> list[CleanableItem]:
+    """Scan Xcode DerivedData, Archives, and iOS DeviceSupport."""
+    items: list[CleanableItem] = []
+
+    # DerivedData — each project subdirectory
+    if XCODE_DERIVED_DATA.exists():
+        try:
+            for entry in sorted(XCODE_DERIVED_DATA.iterdir()):
+                if entry.is_dir() and not entry.name.startswith("."):
+                    size = dir_size_bytes(entry)
+                    # Project name is the dir name before the hash suffix
+                    proj_name = entry.name.split("-")[0] if "-" in entry.name else entry.name
+                    items.append(CleanableItem(
+                        kind=ItemKind.XCODE_DATA,
+                        name=f"DerivedData: {proj_name}",
+                        identifier=str(entry),
+                        size_bytes=size,
+                        status=Status.INACTIVE,
+                        detail=f"path={entry}",
+                    ))
+        except PermissionError:
+            pass
+
+    # Archives — whole directory as one item
+    if XCODE_ARCHIVES.exists():
+        size = dir_size_bytes(XCODE_ARCHIVES)
+        if size > 0:
+            items.append(CleanableItem(
+                kind=ItemKind.XCODE_DATA,
+                name="Archives",
+                identifier=str(XCODE_ARCHIVES),
+                size_bytes=size,
+                status=Status.INACTIVE,
+                detail=f"path={XCODE_ARCHIVES}",
+            ))
+
+    # iOS DeviceSupport — each version directory
+    if XCODE_DEVICE_SUPPORT.exists():
+        try:
+            for entry in sorted(XCODE_DEVICE_SUPPORT.iterdir()):
+                if entry.is_dir():
+                    size = dir_size_bytes(entry)
+                    items.append(CleanableItem(
+                        kind=ItemKind.XCODE_DATA,
+                        name=f"Device Support: {entry.name}",
+                        identifier=str(entry),
+                        size_bytes=size,
+                        status=Status.INACTIVE,
+                        detail=f"path={entry}",
+                    ))
+        except PermissionError:
+            pass
+
+    return items
+
+
+# ─── node_modules Scanner ───────────────────────────────────────────────────
+
+def scan_node_modules(scan_dir: Path, max_depth: int = 5) -> list[CleanableItem]:
+    """Walk scan_dir up to max_depth looking for node_modules directories."""
+    items: list[CleanableItem] = []
+    scan_root = scan_dir.resolve()
+
+    for dirpath, dirnames, _ in os.walk(scan_root):
+        current = Path(dirpath)
+        depth = len(current.relative_to(scan_root).parts)
+        if depth > max_depth:
+            dirnames.clear()
+            continue
+
+        if "node_modules" in dirnames:
+            nm_path = current / "node_modules"
+            # Don't descend into node_modules
+            dirnames.remove("node_modules")
+            size = dir_size_bytes(nm_path)
+            # Use parent directory name as project name
+            proj_name = current.name
+            items.append(CleanableItem(
+                kind=ItemKind.NODE_MODULES,
+                name=proj_name,
+                identifier=str(nm_path),
+                size_bytes=size,
+                status=Status.INACTIVE,
+                detail=f"path={nm_path}",
+            ))
+
+        # Skip hidden dirs and common non-project dirs to speed up walk
+        dirnames[:] = [
+            d for d in dirnames
+            if not d.startswith(".")
+            and d != "node_modules"
+            and d != "__pycache__"
+            and d != ".git"
+            and d != "venv"
+            and d != ".venv"
+        ]
+
+    return items
+
+
+# ─── Docker Scanner ──────────────────────────────────────────────────────────
+
+def scan_docker() -> list[CleanableItem]:
+    """Scan Docker reclaimable resources."""
+    items: list[CleanableItem] = []
+
+    if not cmd_available("docker"):
+        return items
+
+    # Check if daemon is running
+    try:
+        result = run_cmd(["docker", "info"], timeout=10)
+        if result.returncode != 0:
+            return items
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return items
+
+    # Get per-type breakdown
+    try:
+        result = run_cmd(
+            ["docker", "system", "df", "--format", "{{json .}}"],
+            timeout=30,
+        )
+        if result.returncode != 0:
+            return items
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return items
+
+    _type_to_prune = {
+        "Images": "docker image prune -a --force",
+        "Containers": "docker container prune --force",
+        "Build Cache": "docker builder prune --force",
+        "Volumes": "docker volume prune --force",
+        "Local Volumes": "docker volume prune --force",
+    }
+
+    for line in result.stdout.strip().splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+
+        dtype = entry.get("Type", "")
+        reclaimable_str = entry.get("Reclaimable", "0B")
+        # Parse reclaimable size — format like "1.23GB (50%)" or "0B"
+        size_bytes = _parse_docker_size(reclaimable_str)
+
+        prune_cmd = _type_to_prune.get(dtype, "")
+        if not prune_cmd:
+            continue
+
+        items.append(CleanableItem(
+            kind=ItemKind.DOCKER,
+            name=dtype,
+            identifier=prune_cmd,
+            size_bytes=size_bytes,
+            status=Status.INACTIVE,
+            detail=f"reclaimable={reclaimable_str}",
+        ))
+
+    return items
+
+
+def _parse_docker_size(s: str) -> int:
+    """Parse Docker size strings like '1.23GB (50%)' or '500MB' into bytes."""
+    # Strip percentage part
+    s = s.split("(")[0].strip()
+    if not s or s == "0B":
+        return 0
+
+    multipliers = {
+        "B": 1,
+        "KB": 1024,
+        "MB": 1024 ** 2,
+        "GB": 1024 ** 3,
+        "TB": 1024 ** 4,
+        "kB": 1000,
+    }
+
+    for suffix, mult in sorted(multipliers.items(), key=lambda x: -len(x[0])):
+        if s.endswith(suffix):
+            try:
+                num = float(s[: -len(suffix)])
+                return int(num * mult)
+            except ValueError:
+                return 0
+    # Try plain number
+    try:
+        return int(float(s))
+    except ValueError:
+        return 0
+
+
+# ─── Homebrew Scanner ────────────────────────────────────────────────────────
+
+def scan_homebrew() -> list[CleanableItem]:
+    """Scan Homebrew cache."""
+    items: list[CleanableItem] = []
+
+    if not cmd_available("brew"):
+        return items
+
+    try:
+        result = run_cmd(["brew", "--cache"], timeout=10)
+        if result.returncode != 0:
+            return items
+        cache_dir = Path(result.stdout.strip())
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return items
+
+    if cache_dir.exists():
+        size = dir_size_bytes(cache_dir)
+        if size > 0:
+            items.append(CleanableItem(
+                kind=ItemKind.HOMEBREW,
+                name="Homebrew download cache",
+                identifier=str(cache_dir),
+                size_bytes=size,
+                status=Status.INACTIVE,
+                detail=f"path={cache_dir}",
+            ))
+
+    return items
+
+
+# ─── App Caches Scanner ─────────────────────────────────────────────────────
+
+def scan_app_caches() -> list[CleanableItem]:
+    """Scan targeted application cache directories."""
+    items: list[CleanableItem] = []
+
+    for label, cache_dir in APP_CACHE_TARGETS:
+        if cache_dir.exists():
+            size = dir_size_bytes(cache_dir)
+            if size > 0:
+                items.append(CleanableItem(
+                    kind=ItemKind.APP_CACHE,
+                    name=label,
+                    identifier=str(cache_dir),
+                    size_bytes=size,
+                    status=Status.INACTIVE,
+                    detail=f"path={cache_dir}",
+                ))
+
+    return items
+
+
 # ─── Report ───────────────────────────────────────────────────────────────────
 
 def print_header() -> None:
     print()
-    print(Color.bold("sim-cleaner") + Color.dim(f" v{VERSION}"))
-    print(Color.dim("iOS Simulator Storage Manager"))
+    print(Color.bold("dev-cleaner") + Color.dim(f" v{VERSION}"))
+    print(Color.dim("macOS Developer Storage Manager"))
     print(Color.dim("─" * 60))
     print()
 
@@ -507,7 +781,6 @@ def print_section(title: str, items: list[CleanableItem]) -> None:
     print(f"  {Color.bold(title)} ({len(items)} items, {format_bytes(total)} total)")
     print()
 
-    # Table header
     print(f"    {'#':<4} {'Name':<42} {'Size':>10}  {'Status':<10}")
     print(f"    {'─'*4} {'─'*42} {'─'*10}  {'─'*10}")
 
@@ -520,25 +793,32 @@ def print_section(title: str, items: list[CleanableItem]) -> None:
     print()
 
 
-def print_report(
-    runtimes: list[CleanableItem],
-    devices: list[CleanableItem],
-    orphans: list[CleanableItem],
-    caches: list[CleanableItem],
-) -> None:
-    """Print the full analysis report."""
-    all_items = runtimes + devices + orphans + caches
+def print_group_header(title: str) -> None:
+    """Print a group separator."""
+    pad = (56 - len(title)) // 2
+    line = "═" * pad
+    print(f"  {Color.bold(f'{line} {title} {line}')}")
+    print()
+
+
+def print_report(sections: list[Section]) -> None:
+    """Print the full analysis report with grouped sections."""
+    all_items: list[CleanableItem] = []
+    current_group = ""
+
+    for group, title, items in sections:
+        if group != current_group:
+            current_group = group
+            print_group_header(group)
+        print_section(title, items)
+        all_items.extend(items)
+
     total_size = sum(i.size_bytes for i in all_items)
     deletable = [i for i in all_items if i.status != Status.ACTIVE]
     deletable_size = sum(i.size_bytes for i in deletable)
 
-    print_section("Runtimes", runtimes)
-    print_section("Devices", devices)
-    print_section("Orphaned Directories", orphans)
-    print_section("Caches", caches)
-
     print(Color.dim("  ─" * 30))
-    print(f"  Total simulator storage: {Color.bold(format_bytes(total_size))}")
+    print(f"  Total developer storage: {Color.bold(format_bytes(total_size))}")
     print(f"  Potentially reclaimable: {Color.bold(Color.yellow(format_bytes(deletable_size)))}")
     print()
 
@@ -581,7 +861,7 @@ def delete_item(item: CleanableItem, dry_run: bool = False) -> tuple[bool, str]:
             except subprocess.TimeoutExpired:
                 return False, f"Timeout deleting device {item.name}"
 
-        case ItemKind.ORPHAN | ItemKind.CACHE:
+        case ItemKind.ORPHAN | ItemKind.SIM_CACHE:
             path = Path(item.identifier)
             if not path.exists():
                 return True, f"Already gone: {path}"
@@ -599,6 +879,49 @@ def delete_item(item: CleanableItem, dry_run: bool = False) -> tuple[bool, str]:
             except Exception as e:
                 return False, f"Error deleting {path}: {e}"
 
+        case ItemKind.XCODE_DATA | ItemKind.NODE_MODULES | ItemKind.APP_CACHE:
+            path = Path(item.identifier)
+            if not path.exists():
+                return True, f"Already gone: {path}"
+            try:
+                shutil.rmtree(path)
+                return True, f"Deleted: {path}"
+            except PermissionError:
+                return False, f"Permission denied: {path}"
+            except Exception as e:
+                return False, f"Error deleting {path}: {e}"
+
+        case ItemKind.DOCKER:
+            prune_cmd = item.identifier  # Stored as the prune command string
+            try:
+                parts = prune_cmd.split()
+                result = run_cmd(parts, timeout=120)
+                if result.returncode == 0:
+                    return True, f"Docker pruned: {item.name}"
+                else:
+                    err = result.stderr.strip() or result.stdout.strip()
+                    return False, f"Docker prune failed ({item.name}): {err}"
+            except subprocess.TimeoutExpired:
+                return False, f"Timeout pruning Docker {item.name}"
+            except Exception as e:
+                return False, f"Error pruning Docker {item.name}: {e}"
+
+        case ItemKind.HOMEBREW:
+            try:
+                result = run_cmd(
+                    ["brew", "cleanup", "--prune=all"],
+                    timeout=120,
+                )
+                if result.returncode == 0:
+                    return True, f"Homebrew cache cleaned"
+                else:
+                    err = result.stderr.strip() or result.stdout.strip()
+                    return False, f"Homebrew cleanup failed: {err}"
+            except subprocess.TimeoutExpired:
+                return False, f"Timeout running brew cleanup"
+            except Exception as e:
+                return False, f"Error running brew cleanup: {e}"
+
 
 # ─── Interactive UI ───────────────────────────────────────────────────────────
 
@@ -608,12 +931,13 @@ def interactive_select(items: list[CleanableItem], pre_select_safe: bool = True)
         print(Color.dim("  No items to select."))
         return []
 
-    # Pre-select safe items (orphaned/cache, not active)
     if pre_select_safe:
         for item in items:
             if item.status == Status.ORPHANED:
                 item.selected = True
-            elif item.status == Status.INACTIVE and item.kind == ItemKind.CACHE:
+            elif item.status == Status.INACTIVE and item.kind in (
+                ItemKind.SIM_CACHE, ItemKind.APP_CACHE,
+            ):
                 item.selected = True
 
     while True:
@@ -656,7 +980,6 @@ def interactive_select(items: list[CleanableItem], pre_select_safe: bool = True)
             for item in items:
                 item.selected = False
         else:
-            # Try to parse as number(s) — support "1 3 5" or "1,3,5"
             nums = re.findall(r"\d+", choice)
             for num_str in nums:
                 num = int(num_str)
@@ -738,40 +1061,64 @@ def execute_deletion(items: list[CleanableItem], dry_run: bool = False) -> None:
 
 # ─── Full Scan ────────────────────────────────────────────────────────────────
 
-def full_scan() -> tuple[
-    list[CleanableItem],
-    list[CleanableItem],
-    list[CleanableItem],
-    list[CleanableItem],
-]:
-    """Run all scanners. Returns (runtimes, devices, orphans, caches)."""
-    spinner = Spinner("Scanning simulator storage").start()
+def full_scan(scan_dir: Path | None = None) -> tuple[list[Section], list[CleanableItem]]:
+    """Run all scanners. Returns (sections, flat_items)."""
+    spinner = Spinner("Scanning developer storage").start()
 
+    # Simulator scanners
     runtimes = scan_runtimes()
     devices, known_uuids = scan_devices()
     orphans = scan_orphaned_devices(known_uuids)
-    caches = scan_caches()
+    sim_caches = scan_sim_caches()
+
+    # Xcode data
+    xcode_data = scan_xcode_data()
+
+    # Development tools
+    nm_root = scan_dir if scan_dir else Path.home()
+    node_modules = scan_node_modules(nm_root)
+    docker = scan_docker()
+    homebrew = scan_homebrew()
+
+    # App caches
+    app_caches = scan_app_caches()
 
     spinner.stop()
-    return runtimes, devices, orphans, caches
+
+    sections: list[Section] = [
+        ("Simulators", "Runtimes", runtimes),
+        ("Simulators", "Devices", devices),
+        ("Simulators", "Orphaned Directories", orphans),
+        ("Simulators", "Simulator Caches", sim_caches),
+        ("Xcode", "DerivedData / Archives / Device Support", xcode_data),
+        ("Development", "node_modules", node_modules),
+        ("Development", "Docker", docker),
+        ("Development", "Homebrew", homebrew),
+        ("App Caches", "Application Caches", app_caches),
+    ]
+
+    all_items: list[CleanableItem] = []
+    for _, _, items in sections:
+        all_items.extend(items)
+
+    return sections, all_items
 
 
 # ─── CLI Modes ────────────────────────────────────────────────────────────────
 
-def mode_analyze() -> None:
+def mode_analyze(scan_dir: Path | None = None) -> None:
     """Analyze and report only."""
     print_header()
-    runtimes, devices, orphans, caches = full_scan()
-    print_report(runtimes, devices, orphans, caches)
+    sections, _ = full_scan(scan_dir)
+    print_report(sections)
 
 
-def mode_cleanup(dry_run: bool = False) -> None:
+def mode_cleanup(dry_run: bool = False, scan_dir: Path | None = None) -> None:
     """Jump to cleanup selection."""
     print_header()
-    runtimes, devices, orphans, caches = full_scan()
-    print_report(runtimes, devices, orphans, caches)
+    sections, all_items = full_scan(scan_dir)
+    print_report(sections)
 
-    all_items = runtimes + devices + orphans + caches
     if not all_items:
         print(Color.green("  Nothing to clean up!"))
         return
@@ -787,17 +1134,35 @@ def mode_cleanup(dry_run: bool = False) -> None:
         print(Color.dim("  Cancelled."))
 
 
-def mode_quick(dry_run: bool = False) -> None:
-    """Auto-select orphans + caches for deletion."""
+def mode_quick(dry_run: bool = False, scan_dir: Path | None = None) -> None:
+    """Auto-select safe items for deletion."""
     print_header()
-    runtimes, devices, orphans, caches = full_scan()
-    print_report(runtimes, devices, orphans, caches)
+    sections, all_items = full_scan(scan_dir)
+    print_report(sections)
 
-    # Auto-select orphans and caches
-    auto_selected = [i for i in orphans + caches if i.size_bytes > 0]
+    # Quick mode: auto-select safe items
+    # YES: orphaned dirs, sim caches, DerivedData, node_modules,
+    #      Docker reclaimable, Homebrew cache, app caches
+    # NO:  runtimes, devices, archives, device support
+    safe_kinds = {
+        ItemKind.ORPHAN,
+        ItemKind.SIM_CACHE,
+        ItemKind.NODE_MODULES,
+        ItemKind.DOCKER,
+        ItemKind.HOMEBREW,
+        ItemKind.APP_CACHE,
+    }
+
+    auto_selected = [
+        i for i in all_items
+        if i.size_bytes > 0 and (
+            i.kind in safe_kinds
+            or (i.kind == ItemKind.XCODE_DATA and i.name.startswith("DerivedData:"))
+        )
+    ]
 
     if not auto_selected:
-        print(Color.green("  No orphaned data or caches to clean!"))
+        print(Color.green("  No safe items to clean!"))
         return
 
     total = sum(i.size_bytes for i in auto_selected)
@@ -809,24 +1174,38 @@ def mode_quick(dry_run: bool = False) -> None:
         print(Color.dim("  Cancelled."))
 
 
-def mode_interactive(dry_run: bool = False) -> None:
+def mode_interactive(dry_run: bool = False, scan_dir: Path | None = None) -> None:
     """Full interactive mode: report then menu."""
     print_header()
-    runtimes, devices, orphans, caches = full_scan()
-    print_report(runtimes, devices, orphans, caches)
+    sections, all_items = full_scan(scan_dir)
+    print_report(sections)
 
-    all_items = runtimes + devices + orphans + caches
     if not all_items:
-        print(Color.green("  No simulator data found."))
+        print(Color.green("  No developer data found."))
         return
 
-    safe_items = [i for i in orphans + caches if i.size_bytes > 0]
+    # Calculate quick-clean items for display
+    safe_kinds = {
+        ItemKind.ORPHAN,
+        ItemKind.SIM_CACHE,
+        ItemKind.NODE_MODULES,
+        ItemKind.DOCKER,
+        ItemKind.HOMEBREW,
+        ItemKind.APP_CACHE,
+    }
+    safe_items = [
+        i for i in all_items
+        if i.size_bytes > 0 and (
+            i.kind in safe_kinds
+            or (i.kind == ItemKind.XCODE_DATA and i.name.startswith("DerivedData:"))
+        )
+    ]
     all_non_empty = [i for i in all_items if i.size_bytes > 0]
 
     print(Color.bold("  What would you like to do?"))
     print()
     print(f"    {Color.cyan('[1]')} Interactive cleanup (select individual items)")
-    print(f"    {Color.cyan('[2]')} Quick clean (orphans + caches only, {format_bytes(sum(i.size_bytes for i in safe_items))})")
+    print(f"    {Color.cyan('[2]')} Quick clean (safe items, {format_bytes(sum(i.size_bytes for i in safe_items))})")
     print(f"    {Color.cyan('[q]')} Quit")
     print()
 
@@ -848,7 +1227,7 @@ def mode_interactive(dry_run: bool = False) -> None:
 
     elif choice == "2":
         if not safe_items:
-            print(Color.green("  No orphaned data or caches to clean!"))
+            print(Color.green("  No safe items to clean!"))
             return
         if confirm_deletion(safe_items, dry_run=dry_run):
             execute_deletion(safe_items, dry_run=dry_run)
@@ -864,48 +1243,49 @@ def mode_interactive(dry_run: bool = False) -> None:
 # ─── Main ─────────────────────────────────────────────────────────────────────
 
 def main() -> None:
-    # Graceful Ctrl+C
     signal.signal(signal.SIGINT, lambda *_: (print("\n" + Color.dim("  Interrupted.")), sys.exit(130)))
 
     parser = argparse.ArgumentParser(
-        prog="sim-cleaner",
-        description="iOS Simulator Storage Manager — analyze and clean simulator data.",
+        prog="dev-cleaner",
+        description="macOS Developer Storage Manager — analyze and clean developer data.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=textwrap.dedent("""\
             examples:
-              sim-cleaner.py                  Interactive mode
-              sim-cleaner.py --analyze        Report only
-              sim-cleaner.py --cleanup        Jump to cleanup
-              sim-cleaner.py --quick          Auto-clean orphans + caches
-              sim-cleaner.py --dry-run --quick  Preview what quick clean would do
+              dev-cleaner.py                          Interactive mode
+              dev-cleaner.py --analyze                Report only
+              dev-cleaner.py --cleanup                Jump to cleanup
+              dev-cleaner.py --quick                  Auto-clean safe items
+              dev-cleaner.py --dry-run --quick        Preview what quick clean would do
+              dev-cleaner.py --scan-dir ~/Projects    Override node_modules search root
         """),
     )
     parser.add_argument("--analyze", action="store_true", help="Report only, no deletion")
     parser.add_argument("--cleanup", action="store_true", help="Jump to cleanup selection")
-    parser.add_argument("--quick", action="store_true", help="Auto-select orphans + caches")
+    parser.add_argument("--quick", action="store_true", help="Auto-select safe items for cleanup")
     parser.add_argument("--dry-run", action="store_true", help="Preview only, no actual deletion")
-    parser.add_argument("--version", action="version", version=f"sim-cleaner {VERSION}")
+    parser.add_argument(
+        "--scan-dir",
+        type=Path,
+        default=None,
+        help="Root directory for node_modules search (default: ~)",
+    )
+    parser.add_argument("--version", action="version", version=f"dev-cleaner {VERSION}")
 
     args = parser.parse_args()
 
-    # Auto-disable colors when not a TTY
     if not sys.stdout.isatty():
         Color.disable()
 
-    # Verify xcrun is available
-    if shutil.which("xcrun") is None:
-        print("Error: xcrun not found. Install Xcode Command Line Tools:", file=sys.stderr)
-        print("  xcode-select --install", file=sys.stderr)
-        sys.exit(1)
+    scan_dir = args.scan_dir
 
     if args.analyze:
-        mode_analyze()
+        mode_analyze(scan_dir)
     elif args.quick:
-        mode_quick(dry_run=args.dry_run)
+        mode_quick(dry_run=args.dry_run, scan_dir=scan_dir)
     elif args.cleanup:
-        mode_cleanup(dry_run=args.dry_run)
+        mode_cleanup(dry_run=args.dry_run, scan_dir=scan_dir)
     else:
-        mode_interactive(dry_run=args.dry_run)
+        mode_interactive(dry_run=args.dry_run, scan_dir=scan_dir)
 
 
 if __name__ == "__main__":
